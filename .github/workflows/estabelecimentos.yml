@@ -1,0 +1,124 @@
+name: Base de estabelecimentos (SIA/SUS + CNES)
+
+on:
+  schedule:
+    - cron: "23 7 20 * *"   # todo dia 20, depois que o DATASUS publica o mês
+  workflow_dispatch:
+    inputs:
+      anos:
+        description: "Anos (separados por vírgula)"
+        default: "2024,2025,2026"
+      ufs:
+        description: "UFs (separadas por vírgula) ou 'todas'"
+        default: "todas"
+      meses:
+        description: "Só estes meses AAAAMM (vazio = todos os disponíveis)"
+        default: ""
+      refazer:
+        description: "Reprocessar meses já feitos"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: base-estabelecimentos
+  cancel-in-progress: false
+
+jobs:
+  preparar:
+    runs-on: ubuntu-latest
+    outputs:
+      ufs: ${{ steps.u.outputs.ufs }}
+    steps:
+      - id: u
+        run: |
+          U="${{ github.event.inputs.ufs || 'todas' }}"
+          if [ "$U" = "todas" ]; then U="AC,AL,AM,AP,BA,CE,DF,ES,GO,MA,MG,MS,MT,PA,PB,PE,PI,PR,RJ,RN,RO,RR,RS,SC,SE,SP,TO"; fi
+          echo "ufs=$(echo "$U" | tr -d ' ' | jq -R -c 'split(",")')" >> "$GITHUB_OUTPUT"
+
+  sia:
+    needs: preparar
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        uf: ${{ fromJson(needs.preparar.outputs.ufs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Produção ambulatorial de ${{ matrix.uf }}
+        working-directory: scripts
+        run: >
+          python sia.py --uf ${{ matrix.uf }}
+          --anos "${{ github.event.inputs.anos || '2024,2025,2026' }}"
+          --meses "${{ github.event.inputs.meses }}"
+          --saida ../work/sia
+          ${{ github.event.inputs.refazer == 'true' && '--refazer' || '' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sia-${{ matrix.uf }}
+          path: work/sia/${{ matrix.uf }}/
+          if-no-files-found: ignore
+          retention-days: 5
+
+  cnes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Cadastro CNES (nome e tipo das unidades)
+        working-directory: scripts
+        run: |
+          # o cadastro é atualizado no máximo uma vez a cada 25 dias
+          if [ -f ../work/cnes.json.gz ] && [ $(( $(date +%s) - $(git log -1 --format=%ct -- ../work/cnes.json.gz) )) -lt 2160000 ]; then
+            echo "cadastro recente; mantido"; exit 0; fi
+          python cnes.py ../work/cnes.json.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cnes
+          path: work/cnes.json.gz
+          if-no-files-found: ignore
+          retention-days: 5
+
+  montar:
+    needs: [sia, cnes]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          path: work/novos
+      - name: Junta os meses novos
+        run: |
+          shopt -s nullglob
+          for d in work/novos/sia-*; do uf="${d##*-}"; mkdir -p "work/sia/$uf"; cp "$d"/*.json.gz "work/sia/$uf/" 2>/dev/null || true; done
+          if [ -f work/novos/cnes/cnes.json.gz ]; then cp work/novos/cnes/cnes.json.gz work/cnes.json.gz; fi
+          rm -rf work/novos
+      - name: Arquivos por município
+        working-directory: scripts
+        run: cd .. && mkdir -p dados/estab work && python scripts/montar.py
+      - name: Publica
+        run: |
+          git config user.name "safeapp-bot"
+          git config user.email "safeapp-bot@users.noreply.github.com"
+          git add work dados
+          if git diff --cached --quiet; then echo "nada novo"; exit 0; fi
+          git commit -m "Base de estabelecimentos atualizada em $(date +%Y-%m-%d)"
+          git push
