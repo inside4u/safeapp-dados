@@ -1,0 +1,15 @@
+{
+ "geradoEm": "2026-11-27 12:36:25",
+ "cnes": "BASE_DE_DADOS_CNES_202610.ZIP",
+ "anos": {
+  "2025": {
+   "meses": [
+    "202501"
+   ],
+   "municipios": 19,
+   "ufsPorMes": {
+    "202501": 1
+   }
+  }
+ }
+}
