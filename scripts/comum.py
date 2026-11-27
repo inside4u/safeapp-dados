@@ -16,31 +16,97 @@ UFS = ["AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS", "
        "PR", "RJ", "RN", "RO", "RR", "RS", "SC", "SE", "SP", "TO"]
 
 
-def ftp_conectar(tentativas=5):
+MIRROR = "https://datasus-ftp-mirror.nyc3.cdn.digitaloceanspaces.com"  # espelho público do FTP (atualizado diariamente)
+_FTP_OK = None      # None = ainda não testado; False = FTP bloqueado/indisponível neste runner
+_INDICE = None
+
+
+def ftp_conectar(tentativas=3):
+    global _FTP_OK
+    if _FTP_OK is False:
+        raise RuntimeError("FTP indisponível neste runner")
     for t in range(tentativas):
         try:
-            f = ftplib.FTP(FTP_HOST, timeout=120)
+            f = ftplib.FTP(FTP_HOST, timeout=40)
             f.login()
+            _FTP_OK = True
             return f
         except Exception as e:
-            print(f"  FTP indisponível ({e}); nova tentativa em {20 * (t + 1)} s", flush=True)
-            time.sleep(20 * (t + 1))
+            print(f"  FTP indisponível ({e}); nova tentativa em {10 * (t + 1)} s", flush=True)
+            time.sleep(10 * (t + 1))
+    _FTP_OK = False
     raise RuntimeError("não consegui conectar ao FTP do DATASUS")
 
 
-def ftp_listar(pasta):
-    f = ftp_conectar()
-    try:
-        f.cwd(pasta)
-        return f.nlst()
-    finally:
-        try: f.quit()
-        except Exception: pass
-
-
-def ftp_baixar(pasta, nome, destino, tentativas=4):
+def _http(url, destino=None, tentativas=4):
+    import urllib.request
     for t in range(tentativas):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "safeapp-dados"})
+            with urllib.request.urlopen(req, timeout=300) as r:
+                if destino is None:
+                    return r.read()
+                with open(destino, "wb") as out:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        out.write(b)
+                return destino
+        except Exception as e:
+            print(f"  falha HTTP {url.rsplit('/', 1)[-1]} ({e})", flush=True)
+            if getattr(e, "code", None) == 404:
+                break
+            time.sleep(10 * (t + 1))
+    raise RuntimeError("não consegui baixar " + url)
+
+
+def _espelho(pasta):
+    p = pasta.strip("/")
+    return p[len("dissemin/publicos/"):] if p.startswith("dissemin/publicos/") else p
+
+
+def espelho_indice():
+    """Lista completa de arquivos do espelho (caminhos relativos)."""
+    global _INDICE
+    if _INDICE is None:
+        txt = _http(MIRROR + "/rclone_datasus_full_path.txt").decode("utf-8", "ignore")
+        _INDICE = [l.strip().lstrip("./") for l in txt.splitlines() if l.strip()]
+        print(f"  espelho: {len(_INDICE)} caminhos no índice", flush=True)
+    return _INDICE
+
+
+def _no_espelho(pasta):
+    """Arquivos de uma pasta no espelho; se a pasta raiz tiver outro nome lá (ex.: SIASUS x SIA), casa pelo resto do caminho."""
+    rel = _espelho(pasta).lower()
+    idx = espelho_indice()
+    achou = [c for c in idx if c.lower().rsplit("/", 1)[0] == rel]
+    if not achou and "/" in rel:
+        resto = rel.split("/", 1)[1]
+        achou = [c for c in idx if c.lower().rsplit("/", 1)[0].endswith("/" + resto)]
+    return achou
+
+
+def ftp_listar(pasta):
+    try:
         f = ftp_conectar()
+        try:
+            f.cwd(pasta)
+            return f.nlst()
+        finally:
+            try: f.quit()
+            except Exception: pass
+    except Exception as e:
+        print(f"  usando o espelho para listar {pasta} ({e})", flush=True)
+        return [c.rsplit("/", 1)[1] for c in _no_espelho(pasta)]
+
+
+def ftp_baixar(pasta, nome, destino, tentativas=3):
+    for t in range(tentativas if _FTP_OK is not False else 0):
+        try:
+            f = ftp_conectar()
+        except Exception:
+            break
         try:
             f.cwd(pasta)
             with open(destino, "wb") as out:
@@ -52,7 +118,9 @@ def ftp_baixar(pasta, nome, destino, tentativas=4):
         finally:
             try: f.quit()
             except Exception: pass
-    raise RuntimeError("não consegui baixar " + nome)
+    real = next((c for c in _no_espelho(pasta) if c.rsplit("/", 1)[1].lower() == nome.lower()), _espelho(pasta) + "/" + nome)
+    print(f"  baixando do espelho: {real}", flush=True)
+    return _http(MIRROR + "/" + real, destino)
 
 
 def dbc_para_dbf(dbc, dbf):
